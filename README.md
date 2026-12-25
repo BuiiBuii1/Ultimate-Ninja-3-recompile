@@ -2,7 +2,7 @@
 
 <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
 
-This download contains **no game**. It builds the game on your own PC, from your own disc.
+This project contains **no game**. It builds the game on your own PC, from your own disc.
 
 ## You need
 
@@ -11,7 +11,7 @@ This download contains **no game**. It builds the game on your own PC, from your
 
 ## Installing
 
-1. Unpack the whole zip into a short path, for example `C:\UN3`.
+1. Download the zip from the [newest release](https://github.com/BuiiBuii1/Ultimate-Ninja-3-recompile/releases/latest) and unpack all of it into a short path, for example `C:\UN3`.
 2. Open `UN3Launcher.exe` and press **INSTALL**. Windows may warn about it, because it is not signed.
 3. Choose your disc image. It takes about 5 to 30 minutes. If your virus scanner slows it down or stops it, allow the folder.
 4. At the end the launcher makes its pictures from your own game, about 15 seconds. Then press **START**.
@@ -31,6 +31,25 @@ Nothing here needs it, but the download works with it: it asks for your disc ima
 
 Send the file `games\un3\last_run.log` (or `games\un3\install.log` when installing failed) and say what you were doing. Copy it before you start the game again.
 **Never send `ps2run.exe`, the `generated` folder, the `launcher\art` folder or your disc image**: they contain the game or parts of it.
+
+## The source
+
+Everything the game is built with is in this repository, except what other projects publish themselves:
+
+- `third_party/GekkoNet` and `third_party/pcsx2` are links to their own repositories: `git submodule update --init third_party/GekkoNet`. PCSX2 is only needed to build `pcsx2-gsrunner.exe` yourself: apply `patches/pcsx2-un3-all.patch`, then run `scripts/build_gsdx_backend_win.ps1`.
+- The compiler (Zig 0.14.1), Python, SDL2, wgpu-native, zlib and Valve's `steam_api64.dll` are in the release: copy its folders `toolchain`, `steam` and `build` into the clone.
+
+Then `launcher\build.cmd` makes `UN3Launcher.exe`, and **INSTALL** in it builds the game from your disc. `scripts/make_kit.py <version>` makes the release.
+
+| Folder | What is in it |
+| --- | --- |
+| `recomp` | the translators: PlayStation 2 machine code to C++ (`eerecomp`, `vurecomp`) |
+| `runtime`, `host`, `menu` | the console around it: graphics, sound, disc, memory card, rollback online play |
+| `launcher` | the launcher for Windows |
+| `server` | the server for playing online without Steam |
+| `scripts` | building and packaging |
+
+This is a port of [NUN5-Recomp](https://github.com/gmmelo127/NUN5-Recomp) by Samir Nuri to this game. Its Android, Linux and web versions are not part of this one: find them there.
 
 ## Licences
 

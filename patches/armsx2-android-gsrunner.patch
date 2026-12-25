@@ -1,0 +1,1140 @@
+--- a/pcsx2-gsrunner/Main.cpp
++++ b/pcsx2-gsrunner/Main.cpp
+@@ -3,11 +3,14 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cerrno>
++#include <sys/stat.h>
+ #include <chrono>
+ #include <csignal>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cstdint>
+ #include <string>
+ #include <deque>
+ #include <functional>
+@@ -20,13 +23,20 @@
+ 
+ #ifdef _WIN32
+ #include "common/RedtapeWindows.h"
++#else
++#include <sys/mman.h>
+ #endif
+ 
+ #ifdef __linux__
+ // For reading /proc/self/statm (resident set size) on the per-frame path.
+ #include <fcntl.h>
++#include <poll.h>
+ #include <unistd.h>
+ #endif
++#ifdef __ANDROID__
++#include <android/native_window.h>
++#include <mutex>
++#endif
+ 
+ #include "fmt/format.h"
+ 
+@@ -167,6 +177,42 @@
+ static std::optional<bool> s_use_window;
+ static bool s_no_console = false;
+ 
++// ---- recomp GSdx backend serve mode (GIF stream in, RGBA frames out) ------
++static bool s_serve = false;
++#ifdef __ANDROID__
++// In-process Android build (PS2_GSRUNNER_LIBRARY): the app hands over its
++// SurfaceView ANativeWindow directly and GSdx presents its own Vulkan
++// swapchain to it, without any readback or WebGPU presenter process.
++static std::mutex s_android_surface_mutex;
++static ANativeWindow* s_android_surface = nullptr;
++// Extra reference handed to the GS thread/device until the next AcquireRenderWindow,
++// so the UI thread dropping its reference cannot free a window still in use.
++static ANativeWindow* s_acquired_android_surface = nullptr;
++static int s_android_surface_w = 0;
++static int s_android_surface_h = 0;
++static std::atomic<bool> s_surface_update_pending{false};
++static std::atomic<bool> s_embedded_running{false};
++#endif
++static int s_aspect_override = -1;
++static u8* s_shm = nullptr;
++static std::size_t s_shm_size = 0;
++static std::size_t s_slot_size = 0;
++static FILE* s_ctrl = nullptr;
++
++struct alignas(64) GifRingHeader
++{
++	std::atomic<std::uint64_t> write{0};
++	std::atomic<std::uint64_t> read{0};
++	std::uint64_t capacity{0};
++	std::uint64_t reserved[5]{};
++};
++static GifRingHeader* s_gif = nullptr;
++static u8* s_gif_data = nullptr;
++static std::uint64_t s_gif_pos = 0;
++static std::uint64_t s_gif_seq = 0;
++static std::uint64_t s_snap_seq = 0;
++static u32 s_last_w = 0, s_last_h = 0, s_last_slot = 0;
++
+ // -gspin. The CPU set the GS thread was asked to run on, exactly as it was typed, and
+ // the set it turned out to be on once the pin was applied. Both travel to the stats
+ // JSON because a measurement of GS-thread CPU time is only comparable between runs if
+@@ -560,6 +606,10 @@
+ bool GSRunner::InitializeConfig()
+ {
+ 	EmuFolders::SetAppRoot();
++	// Android helper launched from the app: the executable lives in the
++	// read-only native library directory, resources are in app storage.
++	if (const char* app_root = std::getenv("PS2_GS_APP_ROOT"); app_root && *app_root)
++		EmuFolders::AppRoot = app_root;
+ 	if (!EmuFolders::SetResourcesDirectory())
+ 	{
+ 		EarlyError("resources directory '{}' is missing (looked for it under the application root '{}'). "
+@@ -729,6 +779,14 @@
+ 
+ void Host::ReleaseRenderWindow()
+ {
++#if defined(PS2_GSRUNNER_LIBRARY) && defined(__ANDROID__)
++	std::lock_guard<std::mutex> lock(s_android_surface_mutex);
++	if (s_acquired_android_surface)
++	{
++		ANativeWindow_release(s_acquired_android_surface);
++		s_acquired_android_surface = nullptr;
++	}
++#endif
+ }
+ 
+ void Host::BeginPresentFrame()
+@@ -1386,7 +1444,76 @@
+ #define CHECK_ARG(str) !std::strcmp(argv[i], str)
+ #define CHECK_ARG_PARAM(str) (!std::strcmp(argv[i], str) && (((i + 1) < argc) ? true : ((missing_param = (str)), false)))
+ 
+-			if (CHECK_ARG("-help"))
++			if (CHECK_ARG("-serve"))
++			{
++				s_serve = true;
++				s_use_window = false;
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-coreopt"))
++			{
++				const std::string_view kv(argv[++i]);
++				const std::string_view::size_type eq = kv.find('=');
++				if (eq == std::string_view::npos)
++				{
++					ArgError("Bad -coreopt '{}' (expected name=value)", kv);
++					return false;
++				}
++				s_settings_interface.SetStringValue("EmuCore", std::string(kv.substr(0, eq)).c_str(),
++					std::string(kv.substr(eq + 1)).c_str());
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-gsopt"))
++			{
++				const std::string_view kv(argv[++i]);
++				const std::string_view::size_type eq = kv.find('=');
++				if (eq == std::string_view::npos)
++				{
++					ArgError("Bad -gsopt '{}' (expected name=value)", kv);
++					return false;
++				}
++				s_settings_interface.SetStringValue("EmuCore/GS", std::string(kv.substr(0, eq)).c_str(),
++					std::string(kv.substr(eq + 1)).c_str());
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-filter"))
++			{
++				s_settings_interface.SetIntValue("EmuCore/GS", "filter", std::atoi(argv[++i]));
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-aniso"))
++			{
++				s_settings_interface.SetIntValue("EmuCore/GS", "MaxAnisotropy", std::atoi(argv[++i]));
++				continue;
++			}
++			else if (CHECK_ARG_PARAM("-aspect"))
++			{
++				const char* a = argv[++i];
++				const char* name = nullptr;
++				if (StringUtil::Strcasecmp(a, "4:3") == 0)
++				{
++					s_aspect_override = 2; // R4_3
++					name = "4:3";
++				}
++				else if (StringUtil::Strcasecmp(a, "16:9") == 0)
++				{
++					s_aspect_override = 3; // R16_9
++					name = "16:9";
++				}
++				else if (StringUtil::Strcasecmp(a, "stretch") == 0)
++				{
++					s_aspect_override = 0; // Stretch
++					name = "Stretch";
++				}
++				else
++				{
++					ArgError("Unknown aspect '{}'", a);
++					return false;
++				}
++				s_settings_interface.SetStringValue("EmuCore/GS", "AspectRatio", name);
++				continue;
++			}
++			else if (CHECK_ARG("-help"))
+ 			{
+ 				PrintCommandLineHelp(argv[0]);
+ 				return false;
+@@ -2306,7 +2433,7 @@
+ 		params.filename += argv[i];
+ 	}
+ 
+-	if (params.filename.empty())
++	if (params.filename.empty() && !s_serve)
+ 	{
+ 		ArgError("no GS dump filename was given.");
+ 		return false;
+@@ -2325,7 +2452,7 @@
+ 		}
+ 	}
+ 
+-	if (!VMManager::IsGSDumpFileName(params.filename))
++	if (!params.filename.empty() && !VMManager::IsGSDumpFileName(params.filename))
+ 	{
+ 		ArgError("'{}' is not a GS dump (expected .gs, .gs.xz or .gs.zst).", params.filename);
+ 		return false;
+@@ -2388,7 +2515,7 @@
+ 	s_settings_interface.SetBoolValue("InputSources", "XInput", false);
+ 
+ 	// we don't need any sound output
+-	s_settings_interface.SetStringValue("SPU2/Output", "OutputModule", "nullout");
++	s_settings_interface.SetStringValue("SPU2/Output", "Backend", "Null");
+ 
+ 	// none of the bindings are going to resolve to anything
+ 	Pad::ClearPortBindings(s_settings_interface, 0);
+@@ -2930,6 +3057,452 @@
+ 	Console.WriteLn(fmt::format("GS back thread placed on CPU(s) {} (-gsbackpin)", FormatCpuMask(mask)));
+ }
+ 
++
++// ---- GSdx serve mode -------------------------------------------------------
++static bool WriteSyntheticSeed(const std::string& path)
++{
++	constexpr u32 state_size = 8u << 20;
++	std::FILE* f = std::fopen(path.c_str(), "wb");
++	if (!f)
++		return false;
++	const u32 magic = 0xFFFFFFFFu;
++	const u32 header_size = 36u;
++	const u32 header[9] = {0u, state_size, 36u, 0u, 0u, 0u, 0u, 0u, 0u};
++	std::fwrite(&magic, 4, 1, f);
++	std::fwrite(&header_size, 4, 1, f);
++	std::fwrite(header, 4, 9, f);
++	std::vector<std::uint8_t> zeros(1u << 20);
++	u32 left = state_size;
++	while (left)
++	{
++		const u32 n = std::min<u32>(left, static_cast<u32>(zeros.size()));
++		std::fwrite(zeros.data(), 1, n, f);
++		left -= n;
++	}
++	left = 8192;
++	while (left)
++	{
++		const u32 n = std::min<u32>(left, static_cast<u32>(zeros.size()));
++		std::fwrite(zeros.data(), 1, n, f);
++		left -= n;
++	}
++	const std::uint8_t vsync[2] = {1, 0};
++	std::fwrite(vsync, 1, 2, f);
++	std::fclose(f);
++	return true;
++}
++
++static void MapSharedFrameBuffer()
++{
++	const char* fd_str = std::getenv("PS2_GS_SHM_FD");
++	const char* size_str = std::getenv("PS2_GS_SHM_SIZE");
++	if (!fd_str || !size_str)
++		return;
++	const int fd = std::atoi(fd_str);
++	const std::size_t size = static_cast<std::size_t>(std::strtoull(size_str, nullptr, 10));
++	if (fd < 0 || size == 0)
++		return;
++	void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	if (p == MAP_FAILED)
++	{
++		Console.Error("Failed to map the shared frame buffer.");
++		return;
++	}
++	s_shm = static_cast<u8*>(p);
++	s_shm_size = size;
++	s_slot_size = size / 2;
++	Console.WriteLn("Shared frame buffer: %zu MB", size >> 20);
++}
++
++static void MapGifRing()
++{
++	const char* fd_s = std::getenv("PS2_GS_GIF_FD");
++	const char* size_s = std::getenv("PS2_GS_GIF_SIZE");
++	if (!fd_s || !size_s)
++		return;
++	const int fd = std::atoi(fd_s);
++	const std::size_t size = static_cast<std::size_t>(std::strtoull(size_s, nullptr, 10));
++	if (fd < 0 || size <= 4096)
++		return;
++	void* p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++	if (p == MAP_FAILED)
++	{
++		Console.Error("Failed to map the shared GIF ring.");
++		return;
++	}
++	s_gif = static_cast<GifRingHeader*>(p);
++	s_gif_data = static_cast<u8*>(p) + 4096;
++	Console.WriteLn("Shared GIF ring: %zu MB", (size - 4096) >> 20);
++}
++
++static bool WriteAllFd(int fd, const void* data, std::size_t size)
++{
++	const u8* p = static_cast<const u8*>(data);
++	while (size > 0)
++	{
++		const ssize_t n = ::write(fd, p, size);
++		if (n < 0)
++		{
++			if (errno == EINTR)
++				continue;
++			return false;
++		}
++		p += n;
++		size -= static_cast<std::size_t>(n);
++	}
++	return true;
++}
++
++// Publish the measured GPU timings to the (MIT) runtime once every ~0.2 s.
++// The file is the only channel: this process is the GPL-3.0 GSdx backend and
++// the runtime cannot link against it. Written via rename so the reader never
++// sees a half-written snapshot.
++static void ServeStatsPump(bool force)
++{
++	const char* path = std::getenv("PS2_GS_STATS_PATH");
++	if (!path || !*path)
++		return;
++	static auto last_write = std::chrono::steady_clock::now() - std::chrono::seconds(1);
++	const auto now = std::chrono::steady_clock::now();
++	if (!force && std::chrono::duration<double>(now - last_write).count() < 0.2)
++		return;
++	last_write = now;
++	PerformanceMetrics::WindowSnapshot snap{};
++	const bool ok = PerformanceMetrics::TryGetWindowSnapshot(&snap);
++	if (!ok && !force)
++		return;
++	const bool gpu_ok = ok && snap.has_gpu_timer;
++	char buf[256];
++	const int n = std::snprintf(buf, sizeof(buf),
++		"valid=%d\ngpu_timer=%d\ngpu_usage=%.3f\ngpu_ms=%.3f\nseconds=%.3f\nseq=%u\n",
++		ok ? 1 : 0, gpu_ok ? 1 : 0, ok ? snap.gpu_usage : 0.0f, ok ? snap.gpu_ms : 0.0f,
++		ok ? snap.seconds : 0.0f, ok ? snap.sequence : 0u);
++	if (n <= 0 || n >= static_cast<int>(sizeof(buf)))
++		return;
++	const std::string tmp = std::string(path) + ".tmp";
++	std::FILE* f = std::fopen(tmp.c_str(), "wb");
++	if (!f)
++		return;
++	std::fwrite(buf, 1, static_cast<std::size_t>(n), f);
++	std::fclose(f);
++	std::rename(tmp.c_str(), path);
++}
++
++static void ServeLoop()
++{
++	const int out_fd = std::getenv("PS2_GS_FRAME_FD") ? std::atoi(std::getenv("PS2_GS_FRAME_FD")) : 3;
++	const int ctrl_fd = std::getenv("PS2_GS_CTRL_FD") ? std::atoi(std::getenv("PS2_GS_CTRL_FD")) : -1;
++	FILE* cmd_in = stdin;
++	if (const char* cmd_fd_s = std::getenv("PS2_GS_CMD_FD"); cmd_fd_s && *cmd_fd_s) {
++		const int cmd_fd = std::atoi(cmd_fd_s);
++		if (cmd_fd >= 0) {
++			const int dup_fd = ::dup(cmd_fd);
++			if (dup_fd >= 0)
++				cmd_in = ::fdopen(dup_fd, "rb");
++		}
++	}
++	// poll() runs on the pipe fd below; stdio must not pre-read commands into
++	// its userspace buffer, otherwise a command already buffered (e.g. the VRAM
++	// download requested at an FMV start) is never seen as readable and the
++	// runtime blocks forever in fetch_vram().
++	if (cmd_in)
++		::setvbuf(cmd_in, nullptr, _IONBF, 0);
++	auto out = static_cast<FILE*>(nullptr);
++	(void)out;
++	if (std::getenv("PS2_GS_DEBUG"))
++		std::fprintf(stderr, "[gsdx-backend] serve loop ready\n");
++
++	auto last_host_pump = std::chrono::steady_clock::now() - std::chrono::seconds(1);
++	auto pump_host_tasks = [&]() {
++		Host::PumpMessagesOnCPUThread();
++		ServeStatsPump(false);
++		last_host_pump = std::chrono::steady_clock::now();
++	};
++	for (;;)
++	{
++		// Host tasks (Android surface/window changes, settings) are queued
++		// through Host::RunOnCPUThread and only executed by PumpMessages. In
++		// serve mode this thread replaces the dump-replayer loop, so pump them
++		// here with a short poll timeout even when the app is paused/backgrounded.
++		const auto now = std::chrono::steady_clock::now();
++		if (now - last_host_pump >= std::chrono::milliseconds(50))
++			pump_host_tasks();
++		if (cmd_in) {
++			const int pfd = ::fileno(cmd_in);
++			if (pfd >= 0) {
++				struct pollfd pfd_struct { pfd, POLLIN, 0 };
++				const int pr = ::poll(&pfd_struct, 1, 30);
++				if (pr == 0) {
++					pump_host_tasks();
++					continue;
++				}
++				if (pr < 0) {
++					if (errno == EINTR)
++						continue;
++					break;
++				}
++			}
++		}
++		std::uint32_t hdr[4];
++		if (std::fread(hdr, sizeof(std::uint32_t), 4, cmd_in) != 4)
++			break;
++		const std::uint32_t cmd = hdr[0], a = hdr[1], b = hdr[2], c = hdr[3];
++		if (cmd == 0)
++			break;
++		if (cmd == 1)
++		{
++			++s_gif_seq;
++			const std::uint32_t size = b;
++			if (size == 0 || size > (32u << 20) || (size & 15u) != 0)
++				break;
++			const bool atomic = (a & 0x100u) != 0;
++			const std::uint32_t path = a & 0xFFu;
++			if (s_gif && s_gif_data)
++			{
++				const std::uint64_t cap = s_gif->capacity;
++				const std::uint64_t start = s_gif_pos + c;
++				s_gif_pos = start + size;
++				const std::uint64_t published = s_gif->write.load(std::memory_order_acquire);
++				if (!cap || size > cap || (start % cap) + size > cap || start + size > published)
++				{
++					std::fprintf(stderr, "[gsdx] gif ring mismatch path=%u start=%llu size=%u cap=%llu pos=%llu write=%llu read=%llu\n",
++						a, static_cast<unsigned long long>(start), size,
++						static_cast<unsigned long long>(cap), static_cast<unsigned long long>(s_gif_pos),
++						static_cast<unsigned long long>(published),
++						static_cast<unsigned long long>(s_gif->read.load()));
++					break;
++				}
++				u8* ptr = s_gif_data + (start % cap);
++				MTGS::RunOnGSThread([atomic, path, size, ptr, start]() {
++					if (atomic)
++						GSgifTransferAtomic(ptr, size / 16u);
++					else if (path == 2)
++						GSgifTransfer2(const_cast<u8*>(ptr), size / 16u);
++					else if (path == 3)
++						GSgifTransfer3(const_cast<u8*>(ptr), size / 16u);
++					else
++						GSgifTransfer(ptr, size / 16u);
++					s_gif->read.store(start + size, std::memory_order_release);
++				});
++			}
++			else
++			{
++				std::vector<std::uint32_t> data((size + 3u) / 4u);
++				if (std::fread(data.data(), 1, size, cmd_in) != size)
++					break;
++				MTGS::RunOnGSThread([atomic, path, size, data = std::move(data)]() mutable {
++					const u8* ptr = reinterpret_cast<const u8*>(data.data());
++					if (atomic)
++						GSgifTransferAtomic(ptr, size / 16u);
++					else if (path == 2)
++						GSgifTransfer2(const_cast<u8*>(ptr), size / 16u);
++					else if (path == 3)
++						GSgifTransfer3(const_cast<u8*>(ptr), size / 16u);
++					else
++						GSgifTransfer(ptr, size / 16u);
++				});
++			}
++		}
++		else if (cmd == 2)
++		{
++			u32 csr = GSCSRr;
++			if (a & 1u)
++				csr |= 0x2000u;
++			else
++				csr &= ~0x2000u;
++			GSCSRr = csr;
++			MTGS::PostVsyncStart(true);
++		}
++		else if (cmd == 3)
++		{
++			const std::uint32_t slot = c & 1u;
++			const bool force = (c & 2u) != 0u;
++			if (a != s_last_w || b != s_last_h)
++				s_last_w = 0;
++			if (!force && s_last_w && s_gif_seq == s_snap_seq)
++			{
++				const std::uint32_t dims[4] = {s_last_w, s_last_h, s_last_slot, 0};
++				WriteAllFd(out_fd, dims, sizeof(dims));
++				continue;
++			}
++			if (s_aspect_override >= 0)
++				EmuConfig.CurrentAspectRatio = static_cast<AspectRatioType>(s_aspect_override);
++			u32 w = 0, h = 0;
++			std::vector<u32> pixels;
++			const bool snap_ok = MTGS::SaveMemorySnapshot(a, b, true, true, &w, &h, &pixels) && w && h;
++			if (!snap_ok)
++			{
++				const std::uint32_t none[4] = {0, 0, slot, 1};
++				WriteAllFd(out_fd, none, sizeof(none));
++				continue;
++			}
++			const std::uint32_t dims[4] = {w, h, slot, 1};
++			const std::size_t bytes = pixels.size() * sizeof(std::uint32_t);
++			if (s_shm && s_slot_size && bytes <= s_slot_size)
++			{
++				std::memcpy(s_shm + static_cast<std::size_t>(slot) * s_slot_size, pixels.data(), bytes);
++				WriteAllFd(out_fd, dims, sizeof(dims));
++			}
++			else
++			{
++				WriteAllFd(out_fd, dims, sizeof(dims));
++				WriteAllFd(out_fd, pixels.data(), pixels.size() * sizeof(std::uint32_t));
++			}
++			s_last_w = w;
++			s_last_h = h;
++			s_last_slot = slot;
++			s_snap_seq = s_gif_seq;
++		}
++		else if (cmd == 4)
++		{
++			const u64 value = static_cast<u64>(b) | (static_cast<u64>(c) << 32);
++			const u32 offset = a & 0x1FF8u;
++			if (offset < 0x1000)
++				s_last_w = 0;
++			if (offset == 0x1000)
++			{
++				u32 csr = GSCSRr & ~(static_cast<u32>(value) & 0x1Fu);
++				if (static_cast<u32>(value) & 0x200u)
++					csr = 0x551B4000u;
++				std::memcpy(g_RealGSMem + 0x1000, &csr, 4);
++			}
++			else if (offset == 0x1010)
++			{
++				std::memcpy(g_RealGSMem + 0x1010, &value, 4);
++			}
++			else
++			{
++				std::memcpy(g_RealGSMem + offset, &value, 8);
++			}
++		}
++		else if (cmd == 5)
++		{
++			s_last_w = 0;
++			MTGS::RunOnGSThread([]() { GSreset(true); });
++		}
++		else if (cmd == 6)
++		{
++			s_last_w = 0;
++			MTGS::RunOnGSThread([]() { GSgifSoftReset(7); });
++		}
++		else if (cmd == 7)
++		{
++			s_last_w = 0;
++			const std::uint32_t size = a;
++			if (size != (4u << 20))
++				break;
++			std::vector<std::uint8_t> vram(size);
++			if (std::fread(vram.data(), 1, size, cmd_in) != size)
++				break;
++			MTGS::RunOnGSThread([vram = std::move(vram)]() {
++				std::memcpy(g_gs_renderer->m_mem.vm8(), vram.data(), vram.size());
++			});
++		}
++		else if (cmd == 9)
++		{
++			s_last_w = 0;
++			EmuConfig.GS.UpscaleMultiplier = static_cast<float>(a);
++			if (a >= 6)
++			{
++				EmuConfig.GS.ManualUserHacks = true;
++				EmuConfig.GS.UserHacks_NativeScaling = GSNativeScaling::NormalUpscaled;
++			}
++			else
++			{
++				// SLES-55605 GameDB post-effect fix (game stays at 2x-4x).
++				EmuConfig.GS.ManualUserHacks = true;
++				EmuConfig.GS.UserHacks_NativeScaling = GSNativeScaling::Aggressive;
++			}
++			MTGS::ApplySettings();
++		}
++		else if (cmd == 10)
++		{
++			s_last_w = 0;
++			EmuConfig.GS.TextureFiltering = static_cast<BiFiltering>(a & 3u);
++			EmuConfig.GS.MaxAnisotropy = static_cast<u8>(std::min<std::uint32_t>(b, 16u));
++			MTGS::ApplySettings();
++		}
++		else if (cmd == 11)
++		{
++			// Direct host->local image upload for the recomp's FMV reassembly.
++			const std::uint32_t dbp = a & 0x3FFFu;
++			const std::uint32_t dbw = (a >> 16) & 0x3Fu;
++			const std::uint32_t w = b & 0xFFFFu;
++			const std::uint32_t h = (b >> 16) & 0xFFFFu;
++			const std::uint32_t bytes = w * h * 4u;
++			if (!w || !h || bytes > (4u << 20))
++				break;
++			auto write_image = [dbp, dbw, w, h](const std::uint8_t* src, std::uint32_t len) {
++				GIFRegBITBLTBUF blit = {};
++				blit.DBP = static_cast<u32>(dbp);
++				blit.DBW = static_cast<u32>(dbw);
++				blit.DPSM = PSMCT32;
++				g_gs_renderer->WriteLocalImage(blit, 0, 0, w, h, src, static_cast<int>(len));
++			};
++			if (s_gif && s_gif_data)
++			{
++				const std::uint64_t cap = s_gif->capacity;
++				const std::uint64_t start = s_gif_pos + c;
++				s_gif_pos = start + bytes;
++				const std::uint64_t published = s_gif->write.load(std::memory_order_acquire);
++				if (!cap || bytes > cap || (start % cap) + bytes > cap || start + bytes > published)
++					break;
++				u8* ptr = s_gif_data + (start % cap);
++				MTGS::RunOnGSThread([ptr, bytes, write_image, start]() mutable {
++					write_image(ptr, bytes);
++					s_gif->read.store(start + bytes, std::memory_order_release);
++				});
++			}
++			else
++			{
++				std::vector<std::uint8_t> img(bytes);
++				if (std::fread(img.data(), 1, bytes, cmd_in) != bytes)
++					break;
++				MTGS::RunOnGSThread([img = std::move(img), bytes, write_image]() mutable {
++					write_image(img.data(), bytes);
++				});
++			}
++		}
++		else if (cmd == 12)
++		{
++			const bool on = a != 0;
++			const std::uint32_t dbp = b & 0x3FFFu;
++			MTGS::RunOnGSThread([on, dbp]() { g_gs_renderer->SetFMVSuppression(on, dbp); });
++		}
++		else if (cmd == 13)
++		{
++			MTGS::RunOnGSThread([]() {
++				g_gs_renderer->SetFMVSuppression(false, 0);
++				g_gs_renderer->PurgeFMVImage();
++			});
++		}
++		else if (cmd == 16)
++		{
++			MTGS::RunOnGSThread([]() { g_gs_device->ClearCurrent(); });
++		}
++		else if (cmd == 22)
++		{
++			const AspectRatioType ar = static_cast<AspectRatioType>(a);
++			float ratio = 16.0f / 9.0f;
++			std::memcpy(&ratio, &b, sizeof ratio);
++			if (ar == AspectRatioType::Custom)
++				EmuConfig.GS.CustomAspectRatio = ratio;
++			EmuConfig.GS.AspectRatio = ar;
++			EmuConfig.CurrentAspectRatio = ar;
++			s_last_w = 0;
++		}
++		else if (cmd == 8)
++		{
++			std::vector<std::uint8_t> vram(4u << 20);
++			MTGS::RunOnGSThread([&vram]() {
++				std::memcpy(vram.data(), g_gs_renderer->m_mem.vm8(), vram.size());
++			});
++			MTGS::WaitGS(false);
++			WriteAllFd(ctrl_fd >= 0 ? ctrl_fd : out_fd, vram.data(), vram.size());
++		}
++	}
++}
++
+ static void CPUThreadMain(VMBootParameters* params, std::atomic<int>* ret)
+ {
+ 	ret->store(EXIT_FAILURE);
+@@ -2974,6 +3547,28 @@
+ 			}
+ 			while (VMManager::GetState() == VMState::Running)
+ 				VMManager::Execute();
++			if (s_serve)
++			{
++				// Serve mode drives GS outside the VM lifecycle; stop the placement
++				// sampler while the CPU thread sits in ServeLoop() so it cannot
++				// sample slots after VM threads are torn down.
++				ThreadObserver::Stop();
++				ServeLoop();
++				// In serve mode the VM already finished its synthetic seed and
++				// the GS was driven outside the VM lifecycle; the normal
++				// shutdown path crashes in VMManager::Shutdown. The parent
++				// closed the protocol pipes, so exit cleanly here.
++				std::fflush(nullptr);
++#ifdef PS2_GSRUNNER_LIBRARY
++				// Embedded in the app process: stop the message pump and return
++				// to the thread entry instead of killing the whole app process.
++				GSRunner::StopPlatformMessagePump();
++				ret->store(EXIT_SUCCESS);
++				return;
++#else
++				std::_Exit(0);
++#endif
++			}
+ 			// Before Shutdown: the last rungs are still queued on the GS thread, and
+ 			// Finish drains them. After teardown there is no local memory to read.
+ 			GSLadder::Finish();
+@@ -2999,9 +3594,15 @@
+ // is not async-signal-safe — it can assert/log, take mutexes, and WaitGS/WaitVU.
+ static std::atomic<bool> s_signal_stop_requested{false};
+ 
++#ifdef PS2_GSRUNNER_LIBRARY
++extern "C" __attribute__((visibility("default"))) int ps2_gsrunner_embedded_main(int argc, char* argv[])
++#else
+ int main(int argc, char* argv[])
++#endif
+ {
++#ifndef PS2_GSRUNNER_LIBRARY
+ 	CrashHandler::Install();
++#endif
+ 	GSRunner::InitializeConsole();
+ 
+ 	// Before the VM, and so before either VMManager's thread pinning or -gspin, which is
+@@ -3010,8 +3611,10 @@
+ 
+ 	// Clean SIGINT/SIGTERM → VM stop, so DumpStats() still fires on ^C or SIGTERM during -loop 0.
+ 	// Defer the actual stop to the CPU thread (see s_signal_stop_requested).
++#ifndef PS2_GSRUNNER_LIBRARY
+ 	std::signal(SIGINT, [](int) { s_signal_stop_requested.store(true); });
+ 	std::signal(SIGTERM, [](int) { s_signal_stop_requested.store(true); });
++#endif
+ 
+ 	if (!GSRunner::InitializeConfig())
+ 	{
+@@ -3026,6 +3629,23 @@
+ 	if (!GSRunner::ParseCommandLineArgs(argc, argv, params))
+ 		return EXIT_FAILURE;
+ 
++	if (s_serve)
++	{
++		MapSharedFrameBuffer();
++		MapGifRing();
++		if (params.filename.empty())
++		{
++			FileSystem::CreateDirectoryPath(EmuFolders::DataRoot.c_str(), true);
++			const std::string seed = Path::Combine(EmuFolders::DataRoot, "gsdx-synthetic-seed.gs");
++			if (!WriteSyntheticSeed(seed))
++			{
++				EarlyError("Failed to write the synthetic GS seed.");
++				return EXIT_FAILURE;
++			}
++			params.filename = seed;
++		}
++	}
++
+ 	// Emitting a console replay payload needs no VM, no GS device and no window: the
+ 	// dump already carries the freeze and the packet stream, so this is a transform on
+ 	// the file. Do it here and leave, before anything expensive is stood up.
+@@ -3081,9 +3701,15 @@
+ 	GSRunner::SettingsOverride();
+ 
+ 	std::atomic<int> thread_ret;
++#ifdef __ANDROID__
++	s_embedded_running.store(true, std::memory_order_release);
++#endif
+ 	std::thread cputhread(CPUThreadMain, &params, &thread_ret);
+ 	GSRunner::PumpPlatformMessages(/*forever=*/true);
+ 	cputhread.join();
++#ifdef __ANDROID__
++	s_embedded_running.store(false, std::memory_order_release);
++#endif
+ 
+ 	RenderDocCapture::Shutdown();
+ 	GSRunner::DestroyPlatformWindow();
+@@ -3091,6 +3717,48 @@
+ 	return thread_ret.load();
+ }
+ 
++#ifdef PS2_GSRUNNER_LIBRARY
++extern "C" __attribute__((visibility("default"))) void ps2_gsrunner_set_android_surface(void* window, int width, int height)
++{
++	// Runs on the app's UI thread. Keep our own reference to the ANativeWindow
++	// while GSdx uses it; SDL releases its reference when the SurfaceView is
++	// recreated. The GS device holds a second reference (s_acquired_android_surface)
++	// so releasing the old one here can never free a window still being presented.
++	ANativeWindow* next = static_cast<ANativeWindow*>(window);
++	bool changed = false;
++	{
++		std::lock_guard<std::mutex> lock(s_android_surface_mutex);
++		ANativeWindow* old = s_android_surface;
++		const int old_w = s_android_surface_w;
++		const int old_h = s_android_surface_h;
++		if (next)
++			ANativeWindow_acquire(next);
++		s_android_surface = next;
++		if (width > 0) s_android_surface_w = width;
++		if (height > 0) s_android_surface_h = height;
++		changed = (old != next) || (width > 0 && width != old_w) ||
++			(height > 0 && height != old_h);
++		if (old) ANativeWindow_release(old);
++	}
++	// If the renderer is already running, rebind its Vulkan swapchain when the
++	// UI thread attaches a new SurfaceView (resume/recreate). Duplicate
++	// callbacks are ignored and pending requests are coalesced: two rapid
++	// swapchain recreations on the same ANativeWindow abort Adreno's driver.
++	if (changed && s_embedded_running.load(std::memory_order_acquire))
++	{
++		bool expected = false;
++		if (s_surface_update_pending.compare_exchange_strong(expected, true))
++		{
++			Host::RunOnCPUThread([]() {
++				s_surface_update_pending.store(false, std::memory_order_release);
++				if (MTGS::IsOpen())
++					MTGS::UpdateDisplayWindow();
++			});
++		}
++	}
++}
++#endif
++
+ void Host::PumpMessagesOnCPUThread()
+ {
+ 	// Honor a pending ^C / SIGTERM here, on the CPU thread, where SetState() is
+@@ -3676,6 +4344,36 @@
+ std::optional<WindowInfo> GSRunner::GetPlatformWindowInfo()
+ {
+ 	WindowInfo wi;
++#ifdef __ANDROID__
++	if (s_serve)
++	{
++		std::lock_guard<std::mutex> lock(s_android_surface_mutex);
++		// Drop the reference from the previous acquisition (if any) only now,
++		// on the GS thread, after the old swapchain has been released.
++		if (s_acquired_android_surface)
++		{
++			ANativeWindow_release(s_acquired_android_surface);
++			s_acquired_android_surface = nullptr;
++		}
++		if (s_android_surface)
++		{
++			ANativeWindow_acquire(s_android_surface);
++			s_acquired_android_surface = s_android_surface;
++			wi.type = WindowInfo::Type::Android;
++			wi.window_handle = s_acquired_android_surface;
++			wi.surface_width = s_android_surface_w > 0 ? static_cast<u32>(s_android_surface_w) : 2340u;
++			wi.surface_height = s_android_surface_h > 0 ? static_cast<u32>(s_android_surface_h) : 1080u;
++			wi.surface_scale = 1.0f;
++			wi.surface_refresh_rate = 60.0f;
++		}
++		else
++		{
++			wi.type = WindowInfo::Type::Surfaceless;
++			wi.pending_type = WindowInfo::Type::Android;
++		}
++		return wi;
++	}
++#endif
+ 	if (s_use_window.value_or(true))
+ 	{
+ 		wi.type = WindowInfo::Type::VulkanDirect;
+--- a/pcsx2-gsrunner/CMakeLists.txt
++++ b/pcsx2-gsrunner/CMakeLists.txt
+@@ -72,3 +72,43 @@
+ 	target_link_libraries(pcsx2-gsrunner PRIVATE ${WAYLAND_CLIENT_LIBRARIES})
+ 	target_include_directories(pcsx2-gsrunner PRIVATE ${WAYLAND_CLIENT_INCLUDE_DIRS})
+ endif()
++
++
++# Android experimental direct-presentation library: loaded into the app
++# process so GSdx can render and present on the app's own SurfaceView through
++# its Vulkan swapchain (no WebGPU presenter, no GPU->CPU readback).
++if(ANDROID)
++	add_library(gsrunner_direct SHARED
++		GSLadder.cpp
++		GSLadder.h
++		GSReplayPayload.cpp
++		GSReplayPayload.h
++		Main.cpp
++		GsServiceBridge.cpp
++		RenderDocCapture.cpp
++		RenderDocCapture.h
++	)
++	target_compile_definitions(gsrunner_direct PRIVATE PS2_GSRUNNER_LIBRARY=1)
++	target_include_directories(gsrunner_direct PRIVATE
++		"${CMAKE_BINARY_DIR}/common/include"
++		"${CMAKE_SOURCE_DIR}/pcsx2"
++	)
++	target_link_libraries(gsrunner_direct PRIVATE
++		${CMAKE_DL_LIBS}
++		android
++		log
++		shaderc
++		PCSX2_FLAGS
++		PCSX2
++	)
++	target_link_options(gsrunner_direct PRIVATE
++		"-Wl,-z,max-page-size=16384"
++		"-Wl,-z,common-page-size=16384"
++		"-Wl,-Bsymbolic-functions"
++		"-Wl,--exclude-libs,ALL"
++	)
++	set_target_properties(gsrunner_direct PROPERTIES
++		OUTPUT_NAME "gsrunner_direct"
++		BUILD_RPATH "$ORIGIN"
++	)
++endif()
+--- /dev/null
++++ b/pcsx2-gsrunner/GsServiceBridge.cpp
+@@ -0,0 +1,244 @@
++// Android JNI bridge for the GPL GSdx backend running in its own app process.
++// Receives the SurfaceView Surface from Java, listens on a private Unix socket
++// and accepts the MIT runtime's IPC descriptors + arguments via SCM_RIGHTS.
++#include <jni.h>
++#include <android/log.h>
++#include <android/native_window.h>
++#include <android/native_window_jni.h>
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cerrno>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++extern "C" void ps2_gsrunner_set_android_surface(void* window, int width, int height);
++extern "C" int ps2_gsrunner_embedded_main(int argc, char** argv);
++
++namespace {
++
++constexpr const char* kTag = "Nun5GsService";
++constexpr std::uint32_t kMagic = 0x4E554E35u;
++
++struct ServiceHeader {
++    std::uint32_t magic;
++    std::uint32_t argc;
++    std::uint32_t env_count;
++    std::uint32_t fd_count;
++    std::uint32_t payload_bytes;
++    std::uint32_t reserved[3];
++};
++
++std::atomic<bool> g_accept_running{false};
++int g_listen_fd = -1;
++std::thread g_accept_thread;
++std::string g_socket_path;
++std::mutex g_init_mutex;
++
++bool read_exact(int fd, void* dst, std::size_t size) {
++    auto* p = static_cast<std::uint8_t*>(dst);
++    while (size > 0) {
++        const ssize_t n = ::recv(fd, p, size, 0);
++        if (n == 0) return false;
++        if (n < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        p += n;
++        size -= static_cast<std::size_t>(n);
++    }
++    return true;
++}
++
++bool read_header(int fd, ServiceHeader& hdr, int fds[8], int& fd_count) {
++    fd_count = 0;
++    iovec iov{&hdr, sizeof hdr};
++    alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int) * 8)]{};
++    msghdr msg{};
++    msg.msg_iov = &iov;
++    msg.msg_iovlen = 1;
++    msg.msg_control = cbuf;
++    msg.msg_controllen = sizeof cbuf;
++    ssize_t n;
++    do {
++        n = ::recvmsg(fd, &msg, MSG_WAITALL);
++    } while (n < 0 && errno == EINTR);
++    if (n != static_cast<ssize_t>(sizeof hdr)) return false;
++    for (cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
++        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
++            const int count = static_cast<int>((cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int));
++            const int* got = reinterpret_cast<const int*>(CMSG_DATA(cmsg));
++            for (int i = 0; i < count && fd_count < 8; ++i)
++                fds[fd_count++] = got[i];
++        }
++    }
++    return true;
++}
++
++void handle_client(int conn) {
++    ServiceHeader hdr{};
++    int fds[8] = {-1,-1,-1,-1,-1,-1,-1,-1};
++    int fd_count = 0;
++    if (!read_header(conn, hdr, fds, fd_count) || hdr.magic != kMagic || hdr.fd_count < 5) {
++        __android_log_print(ANDROID_LOG_ERROR, kTag, "bad service handshake");
++        ::close(conn);
++        return;
++    }
++    std::vector<std::uint8_t> payload(hdr.payload_bytes);
++    if (hdr.payload_bytes && !read_exact(conn, payload.data(), payload.size())) {
++        __android_log_print(ANDROID_LOG_ERROR, kTag, "short service payload");
++        ::close(conn);
++        for (int i = 0; i < fd_count; ++i) if (fds[i] >= 0) ::close(fds[i]);
++        return;
++    }
++    ::close(conn);
++
++    std::vector<std::string> strings;
++    strings.reserve(hdr.argc + hdr.env_count);
++    std::size_t pos = 0;
++    for (std::uint32_t i = 0; i < hdr.argc + hdr.env_count; ++i) {
++        if (pos + 4 > payload.size()) break;
++        std::uint32_t len = 0;
++        std::memcpy(&len, payload.data() + pos, 4);
++        pos += 4;
++        if (pos + len > payload.size()) break;
++        strings.emplace_back(reinterpret_cast<const char*>(payload.data() + pos), len);
++        pos += len;
++    }
++    if (strings.size() < hdr.argc + hdr.env_count) {
++        __android_log_print(ANDROID_LOG_ERROR, kTag, "malformed service payload");
++        for (int i = 0; i < fd_count; ++i) if (fds[i] >= 0) ::close(fds[i]);
++        return;
++    }
++
++    char num[32];
++    auto setfd = [](const char* name, int value) {
++        char b[32];
++        std::snprintf(b, sizeof b, "%d", value);
++        ::setenv(name, b, 1);
++    };
++    setfd("PS2_GS_CMD_FD", fds[0]);
++    setfd("PS2_GS_FRAME_FD", fds[1]);
++    setfd("PS2_GS_CTRL_FD", fds[2]);
++    setfd("PS2_GS_SHM_FD", fds[3]);
++    setfd("PS2_GS_GIF_FD", fds[4]);
++    for (std::uint32_t i = hdr.argc; i < hdr.argc + hdr.env_count; ++i) {
++        const std::string& kv = strings[i];
++        const auto eq = kv.find('=');
++        if (eq == std::string::npos || eq == 0) continue;
++        const std::string key = kv.substr(0, eq);
++        const std::string val = kv.substr(eq + 1);
++        ::setenv(key.c_str(), val.c_str(), 1);
++    }
++    std::vector<std::string> args(strings.begin(), strings.begin() + hdr.argc);
++    __android_log_print(ANDROID_LOG_INFO, kTag, "starting GSdx backend (%u args, %d fds)",
++                        hdr.argc, fd_count);
++    std::vector<int> keep_fds(fds, fds + 5);
++    std::thread([args = std::move(args), keep_fds = std::move(keep_fds)]() mutable {
++        std::vector<char*> av;
++        av.reserve(args.size() + 1);
++        for (std::string& s : args) av.push_back(s.data());
++        av.push_back(nullptr);
++        ps2_gsrunner_embedded_main(static_cast<int>(args.size()), av.data());
++        for (int fd : keep_fds) if (fd >= 0) ::close(fd);
++        __android_log_print(ANDROID_LOG_INFO, kTag, "GSdx backend thread finished");
++    }).detach();
++}
++
++void accept_loop() {
++    while (g_accept_running.load(std::memory_order_acquire)) {
++        sockaddr_un addr{};
++        socklen_t len = sizeof addr;
++        const int conn = ::accept(g_listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
++        if (conn < 0) {
++            if (errno == EINTR) continue;
++            if (!g_accept_running.load(std::memory_order_acquire)) break;
++            std::this_thread::sleep_for(std::chrono::milliseconds(5));
++            continue;
++        }
++        handle_client(conn);
++        break; // one backend instance per app start
++    }
++}
++
++} // namespace
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_nun5_recomp_GsService_nativeInit(JNIEnv* env, jclass, jstring sockPath, jstring logPath) {
++    std::lock_guard<std::mutex> lock(g_init_mutex);
++    if (g_listen_fd >= 0) return;
++    const char* sp = env->GetStringUTFChars(sockPath, nullptr);
++    if (sp) g_socket_path = sp;
++    if (sp) env->ReleaseStringUTFChars(sockPath, sp);
++    const char* lp = logPath ? env->GetStringUTFChars(logPath, nullptr) : nullptr;
++    if (lp && *lp) {
++        if (FILE* f = std::freopen(lp, "w", stderr)) {
++            (void)f;
++            ::dup2(::fileno(stderr), STDOUT_FILENO);
++        }
++    }
++    if (lp) env->ReleaseStringUTFChars(logPath, lp);
++
++    if (g_socket_path.empty()) {
++        __android_log_print(ANDROID_LOG_ERROR, kTag, "empty socket path");
++        return;
++    }
++    ::unlink(g_socket_path.c_str());
++    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        __android_log_print(ANDROID_LOG_ERROR, kTag, "socket failed: %s", std::strerror(errno));
++        return;
++    }
++    sockaddr_un addr{};
++    addr.sun_family = AF_UNIX;
++    if (g_socket_path.size() >= sizeof addr.sun_path) {
++        __android_log_print(ANDROID_LOG_ERROR, kTag, "socket path too long");
++        ::close(fd);
++        return;
++    }
++    std::strncpy(addr.sun_path, g_socket_path.c_str(), sizeof addr.sun_path - 1);
++    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof addr) != 0 || ::listen(fd, 1) != 0) {
++        __android_log_print(ANDROID_LOG_ERROR, kTag, "bind/listen failed: %s", std::strerror(errno));
++        ::close(fd);
++        return;
++    }
++    ::chmod(g_socket_path.c_str(), 0660);
++    g_listen_fd = fd;
++    g_accept_running.store(true, std::memory_order_release);
++    g_accept_thread = std::thread(accept_loop);
++    __android_log_print(ANDROID_LOG_INFO, kTag, "listening on %s", g_socket_path.c_str());
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_nun5_recomp_GsService_nativeSetSurface(JNIEnv* env, jclass, jobject surface, jint width, jint height) {
++    ANativeWindow* win = surface ? ANativeWindow_fromSurface(env, surface) : nullptr;
++    int w = width > 0 ? width : (win ? ANativeWindow_getWidth(win) : 0);
++    int h = height > 0 ? height : (win ? ANativeWindow_getHeight(win) : 0);
++    ps2_gsrunner_set_android_surface(win, w, h);
++    if (win) ANativeWindow_release(win);
++    __android_log_print(ANDROID_LOG_INFO, kTag, "surface %p %dx%d", static_cast<void*>(win), w, h);
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_com_nun5_recomp_GsService_nativeShutdown(JNIEnv*, jclass) {
++    g_accept_running.store(false, std::memory_order_release);
++    if (g_listen_fd >= 0) {
++        ::shutdown(g_listen_fd, SHUT_RDWR);
++        ::close(g_listen_fd);
++        g_listen_fd = -1;
++    }
++    if (g_socket_path.size()) ::unlink(g_socket_path.c_str());
++    if (g_accept_thread.joinable()) g_accept_thread.detach();
++}

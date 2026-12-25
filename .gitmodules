@@ -1,0 +1,6 @@
+[submodule "third_party/pcsx2"]
+	path = third_party/pcsx2
+	url = https://github.com/PCSX2/pcsx2.git
+[submodule "third_party/GekkoNet"]
+	path = third_party/GekkoNet
+	url = https://github.com/HeatXD/GekkoNet

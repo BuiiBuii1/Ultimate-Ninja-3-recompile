@@ -1,0 +1,317 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Ultimate Ninja 3 Recompile",
+  "repo": "BuiiBuii1/Ultimate-Ninja-3-recompile",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your disc image (.iso) of the USA release, serial SLUS-21727",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        }
+      ],
+      "check": {
+        "iso9660": "SLUS_217.27",
+        "ids": [
+          "SLUS-21727"
+        ]
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "UN3Launcher.exe"
+    ],
+    "args": [
+      "--play",
+      "--game",
+      "{input:game}"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "UN3Launcher.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}"
+    ],
+    "label": "Building the game from your disc (about 5 to 30 minutes)",
+    "done": [
+      "{install}/build/native-un3/ps2run.exe",
+      "{install}/build/native-un3/prepared.txt"
+    ]
+  },
+  "saves": [
+    "{data}/memcard.ps2"
+  ],
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/game_settings.ini"
+        }
+      ],
+      "ensure": {
+        "recomp/fps": "30",
+        "recomp/retime": "Off",
+        "recomp/renderer": "WebGPU",
+        "recomp/texture_filter": "Bilinear"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "online",
+      "label": "Play Opens",
+      "help": "Online: pick Steam or a server and type the same room code as your friend. Play once offline first.",
+      "in": "args",
+      "choices": [
+        {
+          "label": "The game",
+          "args": []
+        },
+        {
+          "label": "Online play",
+          "args": [
+            "--menu"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "screen",
+      "label": "Screen",
+      "help": "Play in a window or fill the screen.",
+      "choices": [
+        {
+          "label": "Window",
+          "set": {
+            "recomp/screen_mode": "Windowed"
+          }
+        },
+        {
+          "label": "Borderless full screen",
+          "set": {
+            "recomp/screen_mode": "Borderless"
+          }
+        },
+        {
+          "label": "Full screen",
+          "set": {
+            "recomp/screen_mode": "Fullscreen"
+          }
+        }
+      ],
+      "defaults": {
+        "recomp/screen_mode": "Windowed"
+      },
+      "group": "Video"
+    },
+    {
+      "id": "resolution",
+      "label": "Window Size",
+      "help": "How big the picture is. Larger sizes are also sharper.",
+      "choices": [
+        {
+          "label": "960 x 720",
+          "set": {
+            "recomp/resolution": "960x720"
+          }
+        },
+        {
+          "label": "1280 x 720",
+          "set": {
+            "recomp/resolution": "1280x720"
+          }
+        },
+        {
+          "label": "1600 x 900",
+          "set": {
+            "recomp/resolution": "1600x900"
+          }
+        },
+        {
+          "label": "1920 x 1080",
+          "set": {
+            "recomp/resolution": "1920x1080"
+          }
+        },
+        {
+          "label": "2560 x 1440",
+          "set": {
+            "recomp/resolution": "2560x1440"
+          }
+        }
+      ],
+      "defaults": {
+        "recomp/resolution": "1280x720"
+      },
+      "group": "Video"
+    },
+    {
+      "id": "aspect",
+      "label": "Picture Shape",
+      "help": "4:3 is the original shape. 16:9 stretches the picture to fill a wide screen.",
+      "choices": [
+        {
+          "label": "4:3 (original)",
+          "set": {
+            "recomp/aspect": "4:3"
+          }
+        },
+        {
+          "label": "16:9 (stretched)",
+          "set": {
+            "recomp/aspect": "16:9"
+          }
+        }
+      ],
+      "defaults": {
+        "recomp/aspect": "4:3"
+      },
+      "group": "Video"
+    },
+    {
+      "id": "aniso",
+      "label": "Texture Detail",
+      "help": "Keeps floors and walls clear at an angle.",
+      "choices": [
+        {
+          "label": "Original",
+          "set": {
+            "recomp/aniso": "Off"
+          }
+        },
+        {
+          "label": "Sharper (4x)",
+          "set": {
+            "recomp/aniso": "4x"
+          }
+        },
+        {
+          "label": "Sharpest (16x)",
+          "set": {
+            "recomp/aniso": "16x"
+          }
+        }
+      ],
+      "defaults": {
+        "recomp/aniso": "Off"
+      },
+      "group": "Video"
+    },
+    {
+      "id": "vsync",
+      "label": "V-Sync",
+      "help": "Stops the picture from tearing.",
+      "choices": [
+        {
+          "label": "On",
+          "set": {
+            "recomp/vsync": "On"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "recomp/vsync": "Off"
+          }
+        }
+      ],
+      "defaults": {
+        "recomp/vsync": "On"
+      },
+      "group": "Video"
+    },
+    {
+      "id": "api",
+      "label": "Graphics System",
+      "help": "Leave this on Automatic unless the picture is wrong or stays black.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "recomp/gsdx_api": "Auto"
+          }
+        },
+        {
+          "label": "DirectX 12",
+          "set": {
+            "recomp/gsdx_api": "D3D12"
+          }
+        },
+        {
+          "label": "DirectX 11",
+          "set": {
+            "recomp/gsdx_api": "D3D11"
+          }
+        },
+        {
+          "label": "Vulkan",
+          "set": {
+            "recomp/gsdx_api": "Vulkan"
+          }
+        }
+      ],
+      "defaults": {
+        "recomp/gsdx_api": "Auto"
+      },
+      "group": "Video",
+      "advanced": true
+    }
+  ],
+  "folders": {
+    "data": [
+      {
+        "path": "{data}"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "data",
+      "label": "Open Saves Folder",
+      "help": "Your memory card, its backups and the settings.",
+      "open": "data"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs",
+      "help": "Send last_run.log when something goes wrong.",
+      "open": "logs"
+    }
+  ],
+  "exit_codes": {
+    "20": "The game isn't built yet. Set it up again on its page.",
+    "21": "Your disc image is missing or isn't the US Ultimate Ninja 3 (SLUS-21727). Pick it again on the game's page.",
+    "22": "The game could not be started. Your virus scanner may have blocked it."
+  },
+  "system": {
+    "windows": {
+      "version": "10"
+    },
+    "minimum": {
+      "os": "Windows 10 or 11 (64-bit)",
+      "cpu": "A processor from about 2013 or newer (AVX2)",
+      "cpu_features": [
+        "avx2"
+      ],
+      "gpu": "A graphics card with DirectX 12 or Vulkan",
+      "storage": "4 GB of free space"
+    }
+  }
+}

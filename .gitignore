@@ -1,0 +1,54 @@
+/games/*
+!/games/un3/
+/games/un3/*
+!/games/un3/entries.txt
+*.iso
+*.chd
+*.cso
+*.zip
+*.7z
+*.rar
+
+/generated/
+/tools/
+/build/
+
+*.ppm
+*.wav
+__pycache__/
+
+/third_party/wgpu-native/
+
+/dist/
+/work/
+
+# Local game data, savestates and developer artifacts
+/states/
+/capturas/
+/evidencias/
+/probe_tmp/
+/game_settings.ini
+/game_settings.local.dev
+*.ps2
+*.zst
+*.gs
+*.log
+
+# Editor/desktop metadata and Python bytecode
+.directory
+*.pyc
+# Assets de release locais (aba Releases do GitHub)
+/releases/
+/nao-enviar/
+
+# from Valve, under its own agreement: not to be passed on with the sources
+/third_party/steamworks/
+
+# build tools, built programs, this PC's paths and settings
+/toolchain/
+/UN3Launcher.exe
+/server/deploy/un3-server-*
+/iso_path.txt
+/launcher/launcher.ini
+# made from captures of the game
+/launcher/art/
