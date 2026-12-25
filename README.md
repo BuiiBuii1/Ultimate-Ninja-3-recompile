@@ -18,7 +18,7 @@ This download contains **no game**. It builds the game on your own PC, from your
 
 - Both players need the **same download**: the game only connects equal versions.
 - *My own server*: one of you runs `build\server\un3-server.exe` (or **Run a server here** in the launcher) and opens UDP port 47733 in the router, or rents a small Linux machine and runs `server/deploy/install.sh` there.
-- *Steam*: nothing else to download. Both of you open Steam, each with your own account, choose **Steam** on the ONLINE page and type the same room code. Steam shows you as playing Spacewar, its test game. A match between two real accounts has not been tried yet.
+- *Steam*: nothing else to download. Both of you open Steam, each with your own account, choose **Steam** on the ONLINE page and type the same room code. Steam shows you as playing Spacewar, its test game. Tested in real matches. If the buttons feel slow and your friend is not far away, player 1 sets **Button delay** to **1 - quickest**.
 - When you connect directly, the other player can see your internet address.
 
 ## If something goes wrong
