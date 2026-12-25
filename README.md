@@ -1,5 +1,7 @@
 # Ultimate Ninja 3 for PC
 
+<a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 This download contains **no game**. It builds the game on your own PC, from your own disc.
 
 ## You need
@@ -13,6 +15,10 @@ This download contains **no game**. It builds the game on your own PC, from your
 2. Open `UN3Launcher.exe` and press **INSTALL**. Windows may warn about it, because it is not signed.
 3. Choose your disc image. It takes about 5 to 30 minutes. If your virus scanner slows it down or stops it, allow the folder.
 4. At the end the launcher makes its pictures from your own game, about 15 seconds. Then press **START**.
+
+## With RecompLauncher
+
+Nothing here needs it, but the download works with it: it asks for your disc image, builds the game and shows the settings on its page. To play online, set **Play Opens** to **Online play** there. Your memory card, settings and logs are then in the `recompdata` folder.
 
 ## Playing online
 
